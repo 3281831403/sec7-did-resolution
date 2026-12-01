@@ -11,7 +11,7 @@ from __future__ import annotations
 import copy
 import re
 
-_METHOD = re.compile(r"[A-Za-z0-9]+")
+_METHOD = re.compile(r"[a-z0-9]+")
 _CONTEXT = "https://www.w3.org/ns/did/v1"
 _HEX = "0123456789abcdefABCDEF"
 _UNRESERVED = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
@@ -59,7 +59,7 @@ def parse_did(did):
         raise _bad("did", "did must be text")
     if any(char.isspace() for char in did):
         raise _bad("did", "did must not contain whitespace")
-    if "?" in did:
+    if "?" in did or "#" in did:
         raise _bad("did", "did must not carry a fragment or query")
     if not did.startswith("did:"):
         raise _bad("did", "did must start with did:")
@@ -77,14 +77,14 @@ def parse_did(did):
 def canonical_did(did):
     """Return the canonical spelling of a DID."""
     parsed = parse_did(did)
-    return "did:" + parsed["method"] + ":" + parsed["method_id"]
+    return "did:" + parsed["method"] + ":" + _normalise_percent(parsed["method_id"])
 
 
 def validate_document(document, did):
     """Check the DID document shape and its binding to the identifier."""
     if not isinstance(document, dict):
         raise _bad("document", "did document must be an object")
-    if str(document.get("id", "")).lower() != did.lower():
+    if document.get("id") != did:
         raise _bad("document", "did document id does not match")
     context = document.get("@context")
     if isinstance(context, str):
@@ -94,6 +94,8 @@ def validate_document(document, did):
     aliases = document.get("alsoKnownAs", [])
     if not isinstance(aliases, list) or any(not isinstance(item, str) for item in aliases):
         raise _bad("document", "also known as must be an array of strings")
+    if did in aliases:
+        raise _bad("document", "also known as must not contain the did itself")
     methods = document.get("verificationMethod", [])
     if not isinstance(methods, list):
         raise _bad("document", "verification methods must be an array")
@@ -104,6 +106,8 @@ def validate_document(document, did):
         identifier = method.get("id")
         if not isinstance(identifier, str):
             raise _bad("document", "verification method id must be text")
+        if not identifier.startswith(prefix):
+            raise _bad("document", "verification method id must be under the did")
         if len(identifier) == len(prefix):
             raise _bad("document", "verification method id must name a fragment")
         if method.get("controller") != did:
@@ -145,6 +149,8 @@ def resolve(did, registry, options=None):
     metadata = entry.get("metadata")
     if not isinstance(metadata, dict):
         return _fail("document", "metadata-missing")
+    if metadata.get("deactivated"):
+        return _fail("status", "deactivated")
     document = entry.get("document")
     try:
         validate_document(document, canonical)
@@ -180,10 +186,12 @@ def apply_update(registry, did, document, version_id):
     if not isinstance(entry, dict):
         raise _bad("lookup", "not-found")
     metadata = dict(entry.get("metadata") or {})
+    if metadata.get("deactivated"):
+        raise _bad("status", "deactivated did must not be updated")
     current = metadata.get("versionId", 0)
     if isinstance(version_id, bool) or not isinstance(version_id, int):
         raise ValueError("version id must be an integer")
-    if version_id < current:
+    if version_id <= current:
         raise _bad("version", "version must increase")
     validate_document(document, canonical)
     registry[canonical] = {
@@ -242,6 +250,10 @@ def dereference(did_url, registry):
             "fragment": None,
             "resource": None,
         }
+    try:
+        fragment = _normalise_percent(fragment)
+    except ValueError:
+        return _fail("fragment", "not-found")
     wanted = result["did"] + "#" + fragment
     for method in result["document"].get("verificationMethod", []):
         if method.get("id") == wanted:
